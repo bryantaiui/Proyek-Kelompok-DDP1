@@ -3,9 +3,11 @@
 Mengubah event kalender .ics menjadi list of dict yang siap disimpan ke SQLite:
   {"uid", "name", "course", "grade_weight", "difficulty", "deadline", "source"}
 """
+import json
 import os
 import re
 import ssl
+import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
@@ -13,6 +15,7 @@ import certifi
 from icalendar import Calendar
 
 WIB = timezone(timedelta(hours=7))
+SCELE_REST_URL = "https://scele.cs.ui.ac.id/webservice/rest/server.php"
 
 # Event yang menandakan tenggat tugas/ujian (dipakai saat filter_mode == "tasks_only")
 _POLA_TUGAS = re.compile(
@@ -117,3 +120,94 @@ def fetch_scele_tasks(timeout: int = 20) -> list[dict]:
     if not url:
         raise RuntimeError("SCELE_ICS_URL belum diatur di file .env")
     return fetch_ics_url(url, filter_mode="tasks_only", source_name="scele", timeout=timeout)
+
+
+# ---------- Status pengumpulan via Moodle Web Services REST API ----------
+
+def _moodle_call(token: str, wsfunction: str, extra: dict | None = None, timeout: int = 15):
+    """Panggil satu fungsi Moodle Web Service. Moodle sering membalas HTTP 200 berisi error,
+    jadi payload {"exception": ...} diubah menjadi RuntimeError (tanpa menyertakan token)."""
+    params = {"wstoken": token, "wsfunction": wsfunction, "moodlewsrestformat": "json"}
+    if extra:
+        params.update(extra)
+    url = f"{SCELE_REST_URL}?{urllib.parse.urlencode(params)}"
+    req = urllib.request.Request(url, headers={"User-Agent": "DDP1-Homework-Monster/1.0"})
+    ctx = ssl.create_default_context(cafile=certifi.where())
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if isinstance(data, dict) and data.get("exception"):
+        raise RuntimeError(f"{data.get('errorcode', 'moodle_error')}: {data.get('message', '')}")
+    return data
+
+
+def _kunci(course, name) -> tuple[str, str]:
+    """Kunci pencocokan (matkul, nama) yang sudah dinormalisasi & lowercase."""
+    return _bersihkan_matkul(course or "").lower(), _bersihkan_nama(name or "").lower()
+
+
+def fetch_completed_task_ids(token: str, active_tasks: list[dict], timeout: int = 15) -> list[int]:
+    """Kembalikan id tugas (dari active_tasks) yang sudah 'submitted' (assignment)
+    atau punya minimal satu attempt 'finished' (kuis) di SCELE.
+
+    active_tasks: list of {"id", "uid", "name", "course"} — hanya tugas .ics yang belum selesai.
+    """
+    if not active_tasks:
+        return []
+
+    userid = _moodle_call(token, "core_webservice_get_site_info", timeout=timeout)["userid"]
+
+    # 1) Katalog Moodle: assignment + kuis dari semua matkul yang diikuti (3 request).
+    katalog = []  # (jenis, id, kunci_pasangan)
+    assign_resp = _moodle_call(token, "mod_assign_get_assignments", timeout=timeout)
+    for c in assign_resp.get("courses", []):
+        for a in c.get("assignments", []):
+            katalog.append(("assign", a["id"], _kunci(c.get("shortname"), a.get("name"))))
+
+    courses = _moodle_call(token, "core_enrol_get_users_courses", {"userid": userid}, timeout=timeout)
+    shortname_by_id = {c["id"]: c.get("shortname", "") for c in courses}
+    if shortname_by_id:
+        quiz_params = {f"courseids[{i}]": cid for i, cid in enumerate(shortname_by_id)}
+        quiz_resp = _moodle_call(token, "mod_quiz_get_quizzes_by_courses", quiz_params, timeout=timeout)
+        for q in quiz_resp.get("quizzes", []):
+            katalog.append(("quiz", q["id"], _kunci(shortname_by_id.get(q.get("course")), q.get("name"))))
+
+    by_pair: dict[tuple[str, str], list] = {}
+    by_name: dict[str, list] = {}
+    for jenis, mid, pair in katalog:
+        by_pair.setdefault(pair, []).append((jenis, mid))
+        by_name.setdefault(pair[1], []).append((jenis, mid))
+
+    # 2) Cocokkan tugas aktif -> item Moodle (kunci utama, lalu fallback nama unik).
+    task_ids_by_item: dict[tuple[str, int], list[int]] = {}
+    for t in active_tasks:
+        pair = _kunci(t.get("course"), t.get("name"))
+        items = by_pair.get(pair)
+        if not items:
+            kandidat = by_name.get(pair[1], [])
+            items = kandidat if len(kandidat) == 1 else []
+        for item in items:
+            task_ids_by_item.setdefault(item, []).append(t["id"])
+
+    # 3) Cek status hanya untuk item Moodle yang cocok dengan tugas aktif.
+    completed_ids: set[int] = set()
+    for (jenis, mid), task_ids in task_ids_by_item.items():
+        if completed_ids.issuperset(task_ids):
+            continue
+        if jenis == "assign":
+            resp = _moodle_call(token, "mod_assign_get_submission_status", {"assignid": mid}, timeout=timeout)
+            last = resp.get("lastattempt") or {}
+            selesai = any(
+                (last.get(k) or {}).get("status") == "submitted" for k in ("submission", "teamsubmission")
+            )
+        else:
+            resp = _moodle_call(
+                token,
+                "mod_quiz_get_user_attempts",
+                {"quizid": mid, "userid": userid, "status": "finished"},
+                timeout=timeout,
+            )
+            selesai = len(resp.get("attempts", [])) > 0
+        if selesai:
+            completed_ids.update(task_ids)
+
+    return sorted(completed_ids)

@@ -5,6 +5,9 @@ function updateSyncStatus(sync) {
   if (!sync || !el) return;
   if (sync.synced) {
     el.textContent = `Tersinkron (+${sync.added} baru, ${sync.total} total) pada ${sync.last_sync_at.replace("T", " ")}`;
+    if (sync.submissions && sync.submissions.auto_completed > 0) {
+      el.textContent += `, +${sync.submissions.auto_completed} monster dikalahkan dari SCELE`;
+    }
   } else if (sync.reason === "throttled" && sync.last_sync_at) {
     el.textContent = `Sync terakhir: ${sync.last_sync_at.replace("T", " ")}`;
   } else if (sync.error) {
@@ -43,20 +46,22 @@ async function deleteCalendar(id) {
   loadCalendars();
 }
 
-async function loadTasks() {
+async function loadTasks(keepStatus = false) {
   const list = document.getElementById("task-list");
   const res = await fetch("/api/tasks");
   if (!res.ok) {
     list.innerHTML = `<p style="color:#b91c1c;">Gagal memuat tugas (HTTP ${res.status}). Cek log terminal.</p>`;
-    return;
+    return null;
   }
   const data = await res.json();
   const tasks = Array.isArray(data) ? data : data.tasks || [];
-  updateSyncStatus(data.sync);
+  if (!keepStatus) {
+    updateSyncStatus(data.sync);
+  }
 
   if (!tasks.length) {
     list.innerHTML = "<p>Belum ada tugas.</p>";
-    return;
+    return data.sync || null;
   }
 
   list.innerHTML = tasks
@@ -80,6 +85,7 @@ async function loadTasks() {
     `
     )
     .join("");
+  return data.sync || null;
 }
 
 async function editTask(id, currentWeight, currentDifficulty) {
@@ -120,7 +126,7 @@ document.getElementById("sync-btn").addEventListener("click", async () => {
   const sync = await res.json();
   updateSyncStatus(sync);
   loadCalendars();
-  loadTasks();
+  loadTasks(true);
 });
 
 document.getElementById("cal-form").addEventListener("submit", async (e) => {
@@ -163,4 +169,29 @@ document.getElementById("task-form").addEventListener("submit", async (e) => {
 });
 
 loadCalendars();
-loadTasks();
+loadTasks().then((sync) => {
+  if (sync && sync.reason === "throttled") {
+    pollSubmissions();
+  }
+});
+
+// Auto-defeat: cek status submit di SCELE tiap 60 detik (hanya saat tab terlihat)
+async function pollSubmissions() {
+  if (document.hidden) return;
+  try {
+    const res = await fetch("/api/sync/submissions", { method: "POST" });
+    if (!res.ok) return;
+    const sub = await res.json();
+    if (sub.checked && sub.auto_completed > 0) {
+      const el = document.getElementById("sync-status");
+      if (el) {
+        el.textContent = `Auto-defeat: ${sub.auto_completed} tugas baru saja disubmit di SCELE (${sub.checked_at.replace("T", " ")})`;
+      }
+      loadTasks(true);
+    }
+  } catch (_) {
+    // Abaikan sementara jika offline; coba lagi siklus berikutnya
+  }
+}
+
+setInterval(pollSubmissions, 60000);

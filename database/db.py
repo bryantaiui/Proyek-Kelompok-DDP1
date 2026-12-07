@@ -225,6 +225,43 @@ def upsert_scele_tasks(scele_tasks, path=None):
     return {"added": added, "updated": updated, "total": len(scele_tasks)}
 
 
+def sync_scele_submissions(path=None):
+    """Cek status pengumpulan tugas & kuis di SCELE via SCELE_WS_TOKEN.
+    Tugas yang sudah 'submitted' / kuis 'finished' otomatis ditandai completed = 1."""
+    token = (os.environ.get("SCELE_WS_TOKEN") or "").strip()
+    if not token:
+        return {"checked": False, "reason": "no_token"}
+
+    with get_connection(path) as conn:
+        rows = conn.execute(
+            "SELECT id, uid, name, course FROM tasks "
+            "WHERE is_deleted = 0 AND completed = 0 AND uid IS NOT NULL"
+        ).fetchall()
+        active_tasks = [dict(r) for r in rows]
+
+    if not active_tasks:
+        return {"checked": True, "auto_completed": 0, "completed_ids": []}
+
+    try:
+        done_ids = scele.fetch_completed_task_ids(token, active_tasks)
+        if done_ids:
+            with get_connection(path) as conn:
+                conn.executemany(
+                    "UPDATE tasks SET completed = 1 WHERE id = ?",
+                    [(tid,) for tid in done_ids],
+                )
+        now_str = datetime.now(WIB).strftime("%Y-%m-%dT%H:%M:%S")
+        return {
+            "checked": True,
+            "auto_completed": len(done_ids),
+            "completed_ids": done_ids,
+            "checked_at": now_str,
+        }
+    except Exception as e:
+        err_msg = str(e).replace(token, "***")
+        return {"checked": False, "error": f"{type(e).__name__}: {err_msg}"}
+
+
 def sync_scele_if_needed(force=False, path=None):
     """Sinkronkan tugas dari semua kalender di tabel `calendars` (plus SCELE_ICS_FILE jika ada)."""
     seed_default_calendar_if_empty(path=path)
@@ -300,6 +337,7 @@ def sync_scele_if_needed(force=False, path=None):
         "total": total_events,
         "last_sync_at": now_str,
     }
+    res["submissions"] = sync_scele_submissions(path=path)
     if errors:
         res["warnings"] = errors
     return res

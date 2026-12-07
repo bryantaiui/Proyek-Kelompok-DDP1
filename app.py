@@ -129,6 +129,14 @@ def api_sync_scele():
     return jsonify(result), status
 
 
+@app.route("/api/sync/submissions", methods=["POST"])
+def api_sync_submissions():
+    """Cek status submit di SCELE secara cepat untuk otomatis mengalahkan monster yang sudah dikerjakan."""
+    result = db.sync_scele_submissions()
+    status = 500 if "error" in result else 200
+    return jsonify(result), status
+
+
 if __name__ == "__main__":
     # Pakai port 5001 agar tidak bentrok dengan AirPlay Receiver macOS di port 5000
     port = int(os.environ.get("PORT", 5001))
