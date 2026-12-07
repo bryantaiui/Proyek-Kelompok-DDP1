@@ -2,7 +2,8 @@
 
 Menyimpan daftar tugas bersama untuk semua mahasiswa AI Major, menggabungkan:
 1. Tugas otomatis dari berbagai kalender .ics (SCELE, Google Calendar, Apple Calendar, dll)
-2. Tugas manual yang ditambahkan langsung di website
+2. Status pengumpulan real-time dari SCELE (`submitted` = 1 saat sudah submit di Moodle)
+3. Tugas manual yang ditambahkan langsung di website (`completed` = 1 saat bos dikalahkan)
 
 Semua fungsi mengembalikan dict/list Python standar agar tim Mekanik (mechanics/priority.py)
 tidak perlu menulis SQL sama sekali.
@@ -25,7 +26,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     grade_weight REAL NOT NULL DEFAULT 5.0,    -- persentase terhadap nilai akhir semester (0 - 100)
     difficulty   INTEGER NOT NULL DEFAULT 3,   -- tingkat kesulitan (1 = mudah .. 5 = sangat sulit)
     deadline     TEXT NOT NULL,                -- format ISO 8601 WIB, mis. "2026-12-05T23:59:00"
-    completed    INTEGER NOT NULL DEFAULT 0,   -- 0 = monster hidup, 1 = monster dikalahkan
+    submitted    INTEGER NOT NULL DEFAULT 0,   -- 0 = belum submit di SCELE, 1 = sudah terkumpul
+    completed    INTEGER NOT NULL DEFAULT 0,   -- 0 = bos belum dikalahkan, 1 = bos dikalahkan di game
     source       TEXT NOT NULL DEFAULT 'manual', -- 'scele', nama kalender, atau 'manual'
     is_edited    INTEGER NOT NULL DEFAULT 0,   -- 1 = pernah diedit di website
     is_deleted   INTEGER NOT NULL DEFAULT 0    -- 1 = dihapus (soft-delete agar sync tidak menambah ulang)
@@ -54,6 +56,8 @@ def init_db(path=None):
     with get_connection(path) as conn:
         conn.executescript(SCHEMA)
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(tasks)")]
+        if "submitted" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN submitted INTEGER NOT NULL DEFAULT 0")
         if "source" not in cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
         if "is_edited" not in cols:
@@ -129,12 +133,12 @@ def get_all_tasks(path=None):
         return [dict(r) for r in rows]
 
 
-def add_task(name, course, grade_weight, difficulty, deadline, uid=None, source="manual", path=None):
+def add_task(name, course, grade_weight, difficulty, deadline, uid=None, source="manual", submitted=0, path=None):
     with get_connection(path) as conn:
         cur = conn.execute(
-            "INSERT INTO tasks (uid, name, course, grade_weight, difficulty, deadline, source) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (uid, name, course, float(grade_weight), int(difficulty), deadline, source),
+            "INSERT INTO tasks (uid, name, course, grade_weight, difficulty, deadline, submitted, source) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (uid, name, course, float(grade_weight), int(difficulty), deadline, int(bool(submitted)), source),
         )
         row = conn.execute("SELECT * FROM tasks WHERE id = ?", (cur.lastrowid,)).fetchone()
         return dict(row)
@@ -177,6 +181,34 @@ def toggle_complete(task_id, path=None):
         return dict(updated)
 
 
+def mark_completed(task_id, completed=1, path=None):
+    """Setel status completed secara eksplisit (mis. saat menang battle RPG)."""
+    val = 1 if completed else 0
+    with get_connection(path) as conn:
+        row = conn.execute(
+            "SELECT id FROM tasks WHERE id = ? AND is_deleted = 0", (task_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute("UPDATE tasks SET completed = ? WHERE id = ?", (val, task_id))
+        updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return dict(updated)
+
+
+def toggle_submitted(task_id, path=None):
+    """Toggle status submitted (untuk tugas manual atau demo 'Serangan terakhir!')."""
+    with get_connection(path) as conn:
+        row = conn.execute(
+            "SELECT submitted FROM tasks WHERE id = ? AND is_deleted = 0", (task_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        new_val = 0 if row["submitted"] else 1
+        conn.execute("UPDATE tasks SET submitted = ? WHERE id = ?", (new_val, task_id))
+        updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return dict(updated)
+
+
 def delete_task(task_id, path=None):
     """Hapus tugas. Tugas dari kalender .ics di-soft-delete agar sync tidak menambahkannya lagi."""
     with get_connection(path) as conn:
@@ -194,7 +226,7 @@ def delete_task(task_id, path=None):
 
 def upsert_scele_tasks(scele_tasks, path=None):
     """Masukkan tugas baru dari .ics; tugas lama hanya diperbarui deadline/nama jika belum diedit.
-    Bobot nilai (grade_weight), kesulitan (difficulty), dan status selesai selalu dipertahankan."""
+    Bobot nilai (grade_weight), kesulitan (difficulty), submitted, dan completed selalu dipertahankan."""
     added = 0
     updated = 0
     with get_connection(path) as conn:
@@ -227,7 +259,8 @@ def upsert_scele_tasks(scele_tasks, path=None):
 
 def sync_scele_submissions(path=None):
     """Cek status pengumpulan tugas & kuis di SCELE via SCELE_WS_TOKEN.
-    Tugas yang sudah 'submitted' / kuis 'finished' otomatis ditandai completed = 1."""
+    Tugas yang sudah 'submitted' / kuis 'finished' otomatis ditandai submitted = 1
+    (siap menerima serangan terakhir / battle di Arena tanpa menghapus status completed)."""
     token = (os.environ.get("SCELE_WS_TOKEN") or "").strip()
     if not token:
         return {"checked": False, "reason": "no_token"}
@@ -235,25 +268,27 @@ def sync_scele_submissions(path=None):
     with get_connection(path) as conn:
         rows = conn.execute(
             "SELECT id, uid, name, course FROM tasks "
-            "WHERE is_deleted = 0 AND completed = 0 AND uid IS NOT NULL"
+            "WHERE is_deleted = 0 AND submitted = 0 AND uid IS NOT NULL"
         ).fetchall()
         active_tasks = [dict(r) for r in rows]
 
     if not active_tasks:
-        return {"checked": True, "auto_completed": 0, "completed_ids": []}
+        return {"checked": True, "auto_submitted": 0, "auto_completed": 0, "submitted_ids": [], "completed_ids": []}
 
     try:
         done_ids = scele.fetch_completed_task_ids(token, active_tasks)
         if done_ids:
             with get_connection(path) as conn:
                 conn.executemany(
-                    "UPDATE tasks SET completed = 1 WHERE id = ?",
+                    "UPDATE tasks SET submitted = 1 WHERE id = ?",
                     [(tid,) for tid in done_ids],
                 )
         now_str = datetime.now(WIB).strftime("%Y-%m-%dT%H:%M:%S")
         return {
             "checked": True,
+            "auto_submitted": len(done_ids),
             "auto_completed": len(done_ids),
+            "submitted_ids": done_ids,
             "completed_ids": done_ids,
             "checked_at": now_str,
         }
