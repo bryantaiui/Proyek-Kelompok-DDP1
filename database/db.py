@@ -180,7 +180,6 @@ def toggle_complete(task_id, path=None):
         updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return dict(updated)
 
-
 def mark_completed(task_id, completed=1, path=None):
     """Setel status completed secara eksplisit (mis. saat menang battle RPG)."""
     val = 1 if completed else 0
